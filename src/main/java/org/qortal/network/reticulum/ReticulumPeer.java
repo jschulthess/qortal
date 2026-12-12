@@ -183,6 +183,9 @@ public class ReticulumPeer implements Peer {
     private int rxFramingErrors = 0;
     // Serialises writes so two messages' segments cannot interleave on the stream
     private final Object txLock = new Object();
+    // The buffer whose outbound stream was left with a partial message (see writeWholeMessage).
+    // Tied to the buffer, not the peer: a new link gets a new buffer and a clean stream.
+    private volatile BufferedRWPair txBrokenBuffer;
     private boolean syncInProgress = false;
     private final Object peerInfoLock = new Object();
     private PeerData peerData;
@@ -904,18 +907,26 @@ public class ReticulumPeer implements Peer {
             try {
                 message = Message.fromByteBuffer(bb);
             } catch (MessageException e) {
-                // Framing is lost (e.g. a message truncated by an older sender): drop what we
-                // have and resynchronise on the next read. Not a sign of a hostile peer — Link
-                // traffic is authenticated — so the peer is not marked misbehaved.
+                // Framing is lost (e.g. the sender gave up part-way through a message and the
+                // next message followed the truncated one). Skip to the next message magic, so
+                // the good messages after the broken one are kept, instead of discarding all
+                // buffered bytes. Not a sign of a hostile peer — Link traffic is authenticated —
+                // so the peer is not marked misbehaved.
+                byte[] magic = Network.getInstance().getMessageMagic();
+                int resume = resyncPosition(this.rxPending, this.rxPendingLength, pos, magic);
+                boolean found = resume + magic.length <= this.rxPendingLength;
                 if (this.rxFramingErrors++ == 0) {
-                    log.info("peerBufferReady - {} from peer {}, discarding {} buffered bytes (further occurrences at DEBUG)",
-                            e.getMessage(), remoteLogId(), this.rxPendingLength - pos);
+                    log.info("peerBufferReady - {} from peer {}, skipping {} bytes to resynchronise (further occurrences at DEBUG)",
+                            e.getMessage(), remoteLogId(), resume - pos);
                 } else {
-                    log.debug("peerBufferReady - {} from peer {}, discarding {} buffered bytes",
-                            e.getMessage(), remoteLogId(), this.rxPendingLength - pos);
+                    log.debug("peerBufferReady - {} from peer {}, skipping {} bytes to resynchronise",
+                            e.getMessage(), remoteLogId(), resume - pos);
                 }
-                pos = this.rxPendingLength;
-                break;
+                pos = resume;
+                if (!found) {
+                    break;
+                }
+                continue;
             }
             if (message == null) {
                 // Incomplete: wait for more bytes
@@ -933,6 +944,31 @@ public class ReticulumPeer implements Peer {
                     : Arrays.copyOfRange(this.rxPending, pos, this.rxPendingLength);
             this.rxPendingLength = remaining;
         }
+    }
+
+    /**
+     * Where to resume parsing after the message starting at {@code pos} failed to parse: the
+     * next occurrence of {@code magic} after {@code pos}. If there is none, the position of the
+     * last {@code magic.length - 1} bytes (which may be the start of a magic split across reads),
+     * so the caller keeps only those. A result {@code r} with {@code r + magic.length <= length}
+     * is a found magic; anything else is the kept tail.
+     */
+    static int resyncPosition(byte[] data, int length, int pos, byte[] magic) {
+        int next = indexOf(data, length, magic, pos + 1);
+        return next >= 0 ? next : Math.max(pos + 1, length - (magic.length - 1));
+    }
+
+    static int indexOf(byte[] data, int length, byte[] pattern, int from) {
+        outer:
+        for (int i = Math.max(from, 0); i <= length - pattern.length; i++) {
+            for (int j = 0; j < pattern.length; j++) {
+                if (data[i + j] != pattern[j]) {
+                    continue outer;
+                }
+            }
+            return i;
+        }
+        return -1;
     }
 
     private void handleIncomingMessage(Message message) {
@@ -1372,13 +1408,35 @@ public class ReticulumPeer implements Peer {
      * packets as needed and waits for window space; {@link #txLock} keeps two messages'
      * packets from interleaving on the stream.
      *
+     * <p>
+     * If a write gives up (no window space for the library's stall timeout, or the link closed),
+     * part of the message may already be on the stream, with no way to send the rest. Any later
+     * message would then follow a truncated one and the receiver loses framing (test-26a on
+     * mainnet: "Message checksum incorrect ... discarding 2538 buffered bytes"). So the stream is
+     * marked broken and the link is closed; the peer reconnects with a fresh link and stream.
+     * Writers already queued on {@link #txLock} return false at once instead of each waiting out
+     * the stall timeout again (which held up the Synchronizer and BlockMinter).
+     *
      * @return true if every byte was handed to the channel
      */
     private boolean writeWholeMessage(BufferedRWPair buf, Message message) throws MessageException {
         byte[] bytes = message.toBytes();
         synchronized (this.txLock) {
-            return buf.write(bytes);
+            if (buf == this.txBrokenBuffer) {
+                return false;
+            }
+            if (buf.write(bytes)) {
+                return true;
+            }
+            this.txBrokenBuffer = buf;
         }
+        closePeerLinkNonBlocking();
+        this.setDeleteMe(true);
+        if (RNS.getInstance().markPeerForImmediateRemoval(this)) {
+            log.info("Write of {} ({} bytes) to {} gave up; stream can no longer be framed, closing link",
+                    message.getType(), bytes.length, remoteLogId());
+        }
+        return false;
     }
 
     /**
